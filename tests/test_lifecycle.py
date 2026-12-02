@@ -6,10 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bleak import BleakError
+from bleak.exc import BleakDBusError
 from dbus_fast import DBusError, Message, MessageType
 from pyftms import ResultCode
 
 from bleaksport import linux_bluez
+from bleaksport.heart_rate import HeartRateMux
 from bleaksport.mux_base import MuxBase
 from bleaksport.trainer import TrainerMux
 
@@ -146,7 +148,7 @@ class _FakeBleakClient:
 
 
 class _LifecycleMux(MuxBase):
-    def __init__(self, *, start_error=None):
+    def __init__(self, *, start_error=None, attempt_pairing=False):
         self.statuses = []
         self.status_event = asyncio.Event()
 
@@ -154,7 +156,12 @@ class _LifecycleMux(MuxBase):
             self.statuses.append(message)
             self.status_event.set()
 
-        super().__init__(roles_to_addrs={"sensor": "AA:BB"}, on_status=on_status)
+        super().__init__(
+            roles_to_addrs={"sensor": "AA:BB"},
+            on_status=on_status,
+            reconnect_backoff_s=0,
+        )
+        self._pair_before_connect = attempt_pairing
         self.start_error = start_error
         self.session_stopped = False
 
@@ -172,6 +179,191 @@ class _LifecycleMux(MuxBase):
 
 
 class MuxLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    _SESSIONS_BEFORE_RESTART = 2
+
+    async def test_pairing_failures_continue_with_hr_samples_and_clean_up(self):
+        for error in (
+            BleakDBusError("org.bluez.Error.AuthenticationFailed", ["Authentication failed"]),
+            BleakDBusError("org.bluez.Error.AuthenticationRejected", ["Pairing rejected"]),
+            BleakDBusError("org.bluez.Error.AuthenticationCanceled", ["Pairing canceled"]),
+            BleakDBusError("org.bluez.Error.AuthenticationTimeout", ["Pairing timed out"]),
+            BleakDBusError("org.bluez.Error.NotSupported", ["Pairing not supported"]),
+            BleakError("Pairing failed: PairingResultStatus.FAILED"),
+            NotImplementedError("Pairing is unavailable"),
+            TimeoutError("Pairing timed out"),
+        ):
+            with self.subTest(error=str(error)):
+                paired = _FakeBleakClient(connect_error=error)
+                unpaired = _FakeBleakClient()
+                samples = []
+                statuses = []
+                mux = HeartRateMux(
+                    addr="AA:BB",
+                    on_sample=samples.append,
+                    on_status=statuses.append,
+                )
+
+                async def start_notify(_uuid, callback, target=mux):
+                    for bpm in (97, 98, 99):
+                        await callback(None, bytearray([0, bpm]))
+                    target._stop_evt.set()
+
+                unpaired.start_notify = AsyncMock(side_effect=start_notify)
+                unpaired.stop_notify = AsyncMock()
+
+                def make_client(_addr, *, pair, first=paired, second=unpaired, **_kwargs):
+                    if pair:
+                        return first
+                    self.assertEqual(first.disconnect_calls, 1)
+                    return second
+
+                with (
+                    patch("bleaksport.mux_base.BleakClient", side_effect=make_client) as factory,
+                    patch("bleaksport.mux_base.logger.warning") as warning,
+                ):
+                    await asyncio.wait_for(mux._run_device("AA:BB", {"hr"}), timeout=1)
+                    await asyncio.sleep(0)
+
+                self.assertEqual(
+                    [call.kwargs["pair"] for call in factory.call_args_list],
+                    [True, False],
+                )
+                self.assertEqual([sample.heart_rate_bpm for sample in samples], [97, 98, 99])
+                self.assertEqual(statuses, [])
+                self.assertEqual(paired.disconnect_calls, 1)
+                self.assertEqual(unpaired.disconnect_calls, 1)
+                unpaired.stop_notify.assert_awaited_once()
+                self.assertIn(str(error), warning.call_args.args[0])
+                self.assertEqual(mux._clients, {})
+                self.assertEqual(mux._sessions, {})
+
+    async def test_pairing_timeout_retries_unpaired(self):
+        paired = _FakeBleakClient()
+        paired.connect = AsyncMock(side_effect=asyncio.Event().wait)
+        unpaired = _FakeBleakClient()
+        mux = _LifecycleMux(attempt_pairing=True)
+
+        with (
+            patch("bleaksport.mux_base.PAIRING_TIMEOUT_S", 0.01),
+            patch("bleaksport.mux_base.BleakClient", side_effect=[paired, unpaired]) as factory,
+        ):
+            await asyncio.wait_for(mux._run_device("AA:BB", {"sensor"}), timeout=1)
+
+        self.assertEqual([call.kwargs["pair"] for call in factory.call_args_list], [True, False])
+        self.assertEqual(paired.disconnect_calls, 1)
+        self.assertEqual(unpaired.disconnect_calls, 1)
+        self.assertTrue(mux.session_stopped)
+        self.assertEqual(mux.statuses, [])
+
+    async def test_stopping_during_pairing_does_not_retry_unpaired(self):
+        connecting = asyncio.Event()
+
+        async def connect():
+            connecting.set()
+            await asyncio.Event().wait()
+
+        client = _FakeBleakClient()
+        client.connect = AsyncMock(side_effect=connect)
+        mux = _LifecycleMux(attempt_pairing=True)
+
+        with patch("bleaksport.mux_base.BleakClient", return_value=client) as factory:
+            task = asyncio.create_task(mux.start())
+            await asyncio.wait_for(connecting.wait(), timeout=1)
+            await asyncio.wait_for(mux.stop(), timeout=1)
+            await task
+
+        self.assertEqual(factory.call_count, 1)
+        self.assertEqual(client.disconnect_calls, 1)
+        self.assertEqual(mux.statuses, [])
+
+    async def test_failed_unpaired_connection_reports_error(self):
+        paired = _FakeBleakClient(connect_error=BleakError("Pairing refused"))
+        unpaired = _FakeBleakClient(connect_error=BleakError("Connection refused"))
+        mux = _LifecycleMux(attempt_pairing=True)
+
+        def stop_on_error(message):
+            mux.statuses.append(message)
+            mux._stop_evt.set()
+
+        mux._on_status = stop_on_error
+        with patch("bleaksport.mux_base.BleakClient", side_effect=[paired, unpaired]) as factory:
+            await asyncio.wait_for(mux._run_device("AA:BB", {"sensor"}), timeout=1)
+
+        self.assertEqual([call.kwargs["pair"] for call in factory.call_args_list], [True, False])
+        self.assertEqual(mux.statuses, ["Bleak error @ AA:BB: BleakError: Connection refused"])
+        self.assertEqual(paired.disconnect_calls, 1)
+        self.assertEqual(unpaired.disconnect_calls, 1)
+
+    async def test_reconnects_remember_pairing_failure_until_restart(self):
+        for pairing_error in (None, BleakError("Pairing unsupported")):
+            with self.subTest(pairing_error=pairing_error):
+                clients = [_FakeBleakClient(), _FakeBleakClient()]
+                if pairing_error:
+                    clients.insert(0, _FakeBleakClient(connect_error=pairing_error))
+                mux = _LifecycleMux(attempt_pairing=True)
+                sessions = []
+
+                async def start_session(_session, client, target=mux, started=sessions):
+                    started.append(client)
+                    client.is_connected = False
+                    if len(started) >= self._SESSIONS_BEFORE_RESTART:
+                        target._stop_evt.set()
+
+                mux._start_session = start_session
+                with patch("bleaksport.mux_base.BleakClient", side_effect=clients) as factory:
+                    await asyncio.wait_for(mux._run_device("AA:BB", {"sensor"}), timeout=1)
+                    mux._stop_evt.clear()
+                    restarted = _FakeBleakClient()
+                    factory.side_effect = [restarted]
+                    await asyncio.wait_for(mux._run_device("AA:BB", {"sensor"}), timeout=1)
+
+                expected_pairs = [True, False, False, True] if pairing_error else [True, True, True]
+                self.assertEqual(
+                    [call.kwargs["pair"] for call in factory.call_args_list],
+                    expected_pairs,
+                )
+                self.assertTrue(
+                    all(client.disconnect_calls == 1 for client in [*clients, restarted]),
+                )
+                self.assertEqual(mux.statuses, [])
+
+    async def test_notification_failure_does_not_retry_unpaired(self):
+        error = BleakDBusError("org.bluez.Error.NotSupported", ["Notifications not supported"])
+        client = _FakeBleakClient()
+        mux = _LifecycleMux(attempt_pairing=True, start_error=error)
+
+        with patch("bleaksport.mux_base.BleakClient", return_value=client) as factory:
+            await mux._run_device("AA:BB", {"sensor"})
+
+        self.assertEqual(factory.call_count, 1)
+        self.assertTrue(factory.call_args.kwargs["pair"])
+        self.assertTrue(mux.session_stopped)
+        self.assertEqual(client.disconnect_calls, 1)
+        self.assertIn(str(error), mux.statuses[0])
+
+    async def test_heart_rate_attempts_pairing_before_notifications(self):
+        client = _FakeBleakClient()
+        mux = HeartRateMux(addr="AA:BB")
+        client.start_notify = AsyncMock(side_effect=lambda *_args: mux._stop_evt.set())
+        client.stop_notify = AsyncMock()
+
+        with patch("bleaksport.mux_base.BleakClient", return_value=client) as factory:
+            await mux._run_device("AA:BB", {"hr"})
+
+        self.assertTrue(factory.call_args.kwargs["pair"])
+        client.start_notify.assert_awaited_once()
+        client.stop_notify.assert_awaited_once()
+        self.assertEqual(client.disconnect_calls, 1)
+
+    async def test_other_muxes_keep_pairing_optional(self):
+        client = _FakeBleakClient()
+        mux = _LifecycleMux()
+
+        with patch("bleaksport.mux_base.BleakClient", return_value=client) as factory:
+            await mux._run_device("AA:BB", {"sensor"})
+
+        self.assertFalse(factory.call_args.kwargs["pair"])
+
     async def test_non_inprogress_bleak_error_reports_device_context(self):
         client = _FakeBleakClient(connect_error=BleakError("connection rejected"))
         mux = _LifecycleMux()
