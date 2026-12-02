@@ -13,8 +13,8 @@ def mac_to_path(mac: str, adapter: str = "hci0") -> str:
     return f"/org/bluez/{adapter}/dev_{mac.replace(':', '_').upper()}"
 
 
-async def bluez_disconnect(mac: str) -> None:
-    """Politely ask BlueZ to disconnect the device (does not clear bonding)."""
+async def bluez_disconnect(mac: str, *, device_path: str | None = None) -> None:
+    """Disconnect without clearing bonding, using the existing Device1 path if supplied."""
     if not _is_linux():
         return
 
@@ -29,7 +29,7 @@ async def bluez_disconnect(mac: str) -> None:
         reply = await bus.call(
             Message(
                 destination="org.bluez",
-                path=mac_to_path(mac),
+                path=device_path or mac_to_path(mac),
                 interface="org.bluez.Device1",
                 member="Disconnect",
             )

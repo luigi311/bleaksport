@@ -126,6 +126,8 @@ class MuxBase:
         pair = self._pair_before_connect
         connect_addr = addr
         while not self._stop_evt.is_set():
+            disconnect_addr = connect_addr
+            disconnect_path: str | None = None
             client: BleakClient | None = None
             session: Any = None
             needs_bluez_fallback = False
@@ -223,6 +225,12 @@ class MuxBase:
                             logger.warning(f"Stopping sessions failed for {addr} {e}")
 
                     if client_to_disconnect is not None:
+                        # The Device1 path can outlive a pairing-related address change.
+                        disconnect_path = getattr(
+                            getattr(client_to_disconnect, "_backend", None),
+                            "_device_path",
+                            None,
+                        )
                         # Pairing can change the address even if connect() fails.
                         connect_addr = client_to_disconnect.address
                         try:
@@ -239,7 +247,7 @@ class MuxBase:
                 if needs_bluez_fallback:
                     try:
                         logger.debug(f"BlueZ fallback disconnecting {addr}")
-                        await bluez_disconnect(connect_addr)
+                        await bluez_disconnect(disconnect_addr, device_path=disconnect_path)
                         logger.debug(f"BlueZ fallback disconnected {addr} successfully")
                     except Exception as e:
                         logger.warning(f"BlueZ fallback disconnect failed for {addr} {e}")

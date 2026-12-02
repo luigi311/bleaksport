@@ -31,6 +31,7 @@ class _FakeBus:
         self.fail_disconnect = fail_disconnect
         self.disconnect_called = False
         self.wait_called = False
+        self.messages = []
 
     async def connect(self):
         if self.fail_connect:
@@ -39,6 +40,7 @@ class _FakeBus:
         return self
 
     async def call(self, _message):
+        self.messages.append(_message)
         if self.fail_call:
             msg = "method call failed"
             raise RuntimeError(msg)
@@ -76,6 +78,7 @@ class BlueZDisconnectTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(bus.disconnect_called)
         self.assertTrue(bus.wait_called)
+        self.assertEqual(bus.messages[0].path, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
 
     async def test_bus_is_closed_when_connect_fails(self):
         bus = _FakeBus(fail_connect=True)
@@ -344,11 +347,14 @@ class MuxLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reconnects_use_updated_address_and_keep_configured_identity(self):
         configured_addr = "AA:BB"
+        device_path = "/org/bluez/hci1/dev_AA_BB"
         for resolved_addr in (configured_addr, "CC:DD"):
             for pairing_error in (None, BleakError("Service discovery failed after pairing")):
                 with self.subTest(resolved_addr=resolved_addr, pairing_error=pairing_error):
                     first = _FakeBleakClient(disconnect_error=True)
-                    second = _FakeBleakClient(address=resolved_addr)
+                    second = _FakeBleakClient(address=resolved_addr, disconnect_error=True)
+                    first._backend = SimpleNamespace(_device_path=device_path)
+                    second._backend = SimpleNamespace(_device_path=device_path)
                     mux = _LifecycleMux(attempt_pairing=True)
                     mux._on_link = Mock()
 
@@ -367,13 +373,14 @@ class MuxLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
                     first.connect = AsyncMock(side_effect=connect)
                     mux._start_session = start_session
-                    fallback = AsyncMock()
+                    buses = [_FakeBus(), _FakeBus()]
                     with (
                         patch(
                             "bleaksport.mux_base.BleakClient",
                             side_effect=[first, second],
                         ) as factory,
-                        patch("bleaksport.mux_base.bluez_disconnect", fallback),
+                        patch.object(linux_bluez, "_is_linux", return_value=True),
+                        patch.object(linux_bluez, "MessageBus", side_effect=buses),
                     ):
                         await asyncio.wait_for(
                             mux._run_device(configured_addr, {"sensor"}),
@@ -392,7 +399,16 @@ class MuxLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         {call.args[0] for call in mux._on_link.call_args_list},
                         {configured_addr},
                     )
-                    fallback.assert_awaited_once_with(resolved_addr)
+                    messages = [message for bus in buses for message in bus.messages]
+                    self.assertEqual(
+                        [message.path for message in messages],
+                        [device_path] * len(buses),
+                    )
+                    for message in messages:
+                        self.assertEqual(message.destination, "org.bluez")
+                        self.assertEqual(message.interface, "org.bluez.Device1")
+                        self.assertEqual(message.member, "Disconnect")
+                    self.assertTrue(all(bus.disconnect_called and bus.wait_called for bus in buses))
                     self.assertEqual(first.disconnect_calls, 1)
                     self.assertEqual(second.disconnect_calls, 1)
                     self.assertEqual(mux._clients, {})
@@ -466,7 +482,7 @@ class MuxLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ):
             await mux._run_device("AA:BB", {"sensor"})
 
-        fallback.assert_awaited_once_with("AA:BB")
+        fallback.assert_awaited_once_with("AA:BB", device_path=None)
 
 
 class _TrainerBleakClient:
