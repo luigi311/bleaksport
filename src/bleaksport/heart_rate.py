@@ -26,6 +26,8 @@ class HeartRateSession:
     BleakClient and emits HeartRateSample via callbacks.
 
     Wraps bleakheart's HeartRate for parsing; mirrors the RunningSession API.
+    Emits per-beat samples when RR intervals are available, otherwise uses
+    the BPM reported by the sensor.
     """
 
     def __init__(self) -> None:
@@ -45,7 +47,9 @@ class HeartRateSession:
             return
 
         self._queue = asyncio.Queue()
-        self._hr = HeartRate(client, queue=self._queue, instant_rate=True, unpack=True)
+        # bleakheart's unpack mode drops frames without RR intervals, including
+        # every standard heart-rate notification from a Polar Verity Sense.
+        self._hr = HeartRate(client, queue=self._queue, instant_rate=False, unpack=False)
         await self._hr.start_notify()
 
         # Start a background task to drain the queue and emit samples
@@ -85,17 +89,23 @@ class HeartRateSession:
                 break
 
             try:
-                # bleakheart unpack=True format: ("DATA", t_ns, (bpm, rr), energy)
-                _, t_ns, (bpm, rr), energy = event
-                t_ms = int(t_ns / 1e6)
+                # bleakheart unpack=False format: ("HR", t_ns, (bpm, rrlist), energy)
+                _, timestamp_ns, (bpm, rr_intervals), energy = event
+                timestamp_ns -= sum(rr_intervals) * 1_000_000
 
-                sample = HeartRateSample(
-                    timestamp_ms=t_ms,
-                    heart_rate_bpm=int(bpm),
-                    rr_interval_ms=float(rr) if rr is not None else None,
-                    energy_expended_kcal=float(energy) if energy is not None else None,
-                )
-                self._emit(sample)
+                # Preserve per-beat rates and timestamps for RR-capable sensors.
+                # A BPM-only notification still produces one sample.
+                for rr in rr_intervals or [None]:
+                    if rr is not None:
+                        timestamp_ns += rr * 1_000_000
+                        bpm = round(60000.0 / rr)
+                    sample = HeartRateSample(
+                        timestamp_ms=timestamp_ns // 1_000_000,
+                        heart_rate_bpm=int(bpm),
+                        rr_interval_ms=float(rr) if rr is not None else None,
+                        energy_expended_kcal=float(energy) if energy is not None else None,
+                    )
+                    self._emit(sample)
             except Exception as exc:
                 print(f"HeartRateSession parse error: {exc!r}")
 
@@ -128,6 +138,11 @@ class HeartRateMux(MuxBase):
 
     on_link(addr, connected, {'hr': bool})
 
+    Attempts pairing before notifications, with a five-second connection limit.
+    If that attempt fails, cleans up and retries without pairing. Reconnects
+    then stay unpaired until the mux restarts. Linux may need a pairing agent
+    for a new bond; sensors requiring authentication still need pairing to work.
+
     Usage::
 
         mux = HeartRateMux(
@@ -137,6 +152,8 @@ class HeartRateMux(MuxBase):
         )
         await mux.start()   # blocks until stop() is called
     """
+
+    _pair_before_connect = True
 
     def __init__(
         self,

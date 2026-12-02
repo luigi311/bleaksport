@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 INPROGRESS_RE = re.compile(r"InProgress", re.IGNORECASE)
 UUID_SC_CONTROL_POINT = s(0x2A55)
+PAIRING_TIMEOUT_S = 5.0
 
 
 class MuxBase:
@@ -30,6 +31,8 @@ class MuxBase:
       - _role_presence_from_client(client) -> dict[str,bool] for advertised roles
       - _format_roles_for_status(roles:set[str]) -> str  (optional).
     """
+
+    _pair_before_connect = False
 
     def __init__(
         self,
@@ -120,15 +123,38 @@ class MuxBase:
 
     # ---- core loop per address ----
     async def _run_device(self, addr: str, roles: set[str]) -> None:
+        pair = self._pair_before_connect
+        connect_addr = addr
         while not self._stop_evt.is_set():
+            disconnect_addr = connect_addr
+            disconnect_path: str | None = None
             client: BleakClient | None = None
             session: Any = None
             needs_bluez_fallback = False
+            retry_unpaired = False
             try:
                 # Connect + start session under the BLE lock
                 async with self._ble_lock:
-                    client = BleakClient(addr, disconnected_callback=lambda _c: None)
-                    await client.connect()
+                    client = BleakClient(
+                        connect_addr,
+                        disconnected_callback=lambda _c: None,
+                        pair=pair,
+                    )
+                    try:
+                        async with asyncio.timeout(PAIRING_TIMEOUT_S if pair else None):
+                            await client.connect()
+                    except Exception as exc:
+                        if not pair:
+                            raise
+                        logger.warning(
+                            f"Connection with pairing failed @ {addr}: {type(exc).__name__}: "
+                            f"{exc}; retrying without pairing",
+                        )
+                        pair = False
+                        retry_unpaired = True
+                        # Finally closes this client before the unpaired attempt.
+                        # Cancellation is not a pairing failure and propagates.
+                        continue
                     # Register resources as soon as they exist. If session setup
                     # fails or the task is cancelled, finally can still close the
                     # Bleak client's per-connection D-Bus bus.
@@ -199,6 +225,14 @@ class MuxBase:
                             logger.warning(f"Stopping sessions failed for {addr} {e}")
 
                     if client_to_disconnect is not None:
+                        # The Device1 path can outlive a pairing-related address change.
+                        disconnect_path = getattr(
+                            getattr(client_to_disconnect, "_backend", None),
+                            "_device_path",
+                            None,
+                        )
+                        # Pairing can change the address even if connect() fails.
+                        connect_addr = client_to_disconnect.address
                         try:
                             logger.debug(f"Disconnecting {addr}")
                             await client_to_disconnect.disconnect()
@@ -213,12 +247,12 @@ class MuxBase:
                 if needs_bluez_fallback:
                     try:
                         logger.debug(f"BlueZ fallback disconnecting {addr}")
-                        await bluez_disconnect(addr)
+                        await bluez_disconnect(disconnect_addr, device_path=disconnect_path)
                         logger.debug(f"BlueZ fallback disconnected {addr} successfully")
                     except Exception as e:
                         logger.warning(f"BlueZ fallback disconnect failed for {addr} {e}")
 
-                if not self._stop_evt.is_set():
+                if not self._stop_evt.is_set() and not retry_unpaired:
                     await asyncio.sleep(self._reconnect_backoff_s)
 
     async def _sc_cp_set_cumulative(
