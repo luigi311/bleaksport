@@ -3,7 +3,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from bleak import BleakError
 from bleak.exc import BleakDBusError
@@ -127,7 +127,8 @@ class BlueZDisconnectTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _FakeBleakClient:
-    def __init__(self, *, connect_error=None, disconnect_error=False):
+    def __init__(self, *, connect_error=None, disconnect_error=False, address="AA:BB"):
+        self.address = address
         self.connect_error = connect_error
         self.is_connected = False
         self.disconnect_error = disconnect_error
@@ -340,6 +341,63 @@ class MuxLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(mux.session_stopped)
         self.assertEqual(client.disconnect_calls, 1)
         self.assertIn(str(error), mux.statuses[0])
+
+    async def test_reconnects_use_updated_address_and_keep_configured_identity(self):
+        configured_addr = "AA:BB"
+        for resolved_addr in (configured_addr, "CC:DD"):
+            for pairing_error in (None, BleakError("Service discovery failed after pairing")):
+                with self.subTest(resolved_addr=resolved_addr, pairing_error=pairing_error):
+                    first = _FakeBleakClient(disconnect_error=True)
+                    second = _FakeBleakClient(address=resolved_addr)
+                    mux = _LifecycleMux(attempt_pairing=True)
+                    mux._on_link = Mock()
+
+                    async def connect(target=first, address=resolved_addr, error=pairing_error):
+                        target.address = address
+                        if error:
+                            raise error
+                        target.is_connected = True
+
+                    async def start_session(session, client, target=mux, last=second):
+                        self.assertEqual(target._clients, {configured_addr: client})
+                        self.assertEqual(target._sessions, {configured_addr: session})
+                        client.is_connected = False
+                        if client is last:
+                            target._stop_evt.set()
+
+                    first.connect = AsyncMock(side_effect=connect)
+                    mux._start_session = start_session
+                    fallback = AsyncMock()
+                    with (
+                        patch(
+                            "bleaksport.mux_base.BleakClient",
+                            side_effect=[first, second],
+                        ) as factory,
+                        patch("bleaksport.mux_base.bluez_disconnect", fallback),
+                    ):
+                        await asyncio.wait_for(
+                            mux._run_device(configured_addr, {"sensor"}),
+                            timeout=1,
+                        )
+
+                    self.assertEqual(
+                        [call.args[0] for call in factory.call_args_list],
+                        [configured_addr, resolved_addr],
+                    )
+                    self.assertEqual(
+                        [call.kwargs["pair"] for call in factory.call_args_list],
+                        [True, pairing_error is None],
+                    )
+                    self.assertEqual(
+                        {call.args[0] for call in mux._on_link.call_args_list},
+                        {configured_addr},
+                    )
+                    fallback.assert_awaited_once_with(resolved_addr)
+                    self.assertEqual(first.disconnect_calls, 1)
+                    self.assertEqual(second.disconnect_calls, 1)
+                    self.assertEqual(mux._clients, {})
+                    self.assertEqual(mux._sessions, {})
+                    self.assertEqual(mux.statuses, [])
 
     async def test_heart_rate_attempts_pairing_before_notifications(self):
         client = _FakeBleakClient()

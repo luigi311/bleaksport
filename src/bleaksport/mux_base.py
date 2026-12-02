@@ -124,6 +124,7 @@ class MuxBase:
     # ---- core loop per address ----
     async def _run_device(self, addr: str, roles: set[str]) -> None:
         pair = self._pair_before_connect
+        connect_addr = addr
         while not self._stop_evt.is_set():
             client: BleakClient | None = None
             session: Any = None
@@ -133,7 +134,7 @@ class MuxBase:
                 # Connect + start session under the BLE lock
                 async with self._ble_lock:
                     client = BleakClient(
-                        addr,
+                        connect_addr,
                         disconnected_callback=lambda _c: None,
                         pair=pair,
                     )
@@ -222,6 +223,8 @@ class MuxBase:
                             logger.warning(f"Stopping sessions failed for {addr} {e}")
 
                     if client_to_disconnect is not None:
+                        # Pairing can change the address even if connect() fails.
+                        connect_addr = client_to_disconnect.address
                         try:
                             logger.debug(f"Disconnecting {addr}")
                             await client_to_disconnect.disconnect()
@@ -236,7 +239,7 @@ class MuxBase:
                 if needs_bluez_fallback:
                     try:
                         logger.debug(f"BlueZ fallback disconnecting {addr}")
-                        await bluez_disconnect(addr)
+                        await bluez_disconnect(connect_addr)
                         logger.debug(f"BlueZ fallback disconnected {addr} successfully")
                     except Exception as e:
                         logger.warning(f"BlueZ fallback disconnect failed for {addr} {e}")
