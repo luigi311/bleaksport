@@ -32,6 +32,9 @@ reading for that connection. Disconnecting cancels metadata work and emits an
 empty `DeviceInfo` so consumers can clear stale readings. Queued battery
 notifications from the disconnected session are ignored.
 
-Running and cycling samples expose `source_addresses`, keyed by measurement
-field name. Each address matches the key passed to `on_device_info`. These
-addresses are excluded when serializing the sample.
+Running and cycling samples expose `source_addresses` for `speed_mps`,
+`distance_m`, `cadence_spm`, `cadence_rpm`, `stride_length_m`, `wheel_rpm`, and
+`power_watts`. Each address matches the key passed to `on_device_info`.
+Cumulative wheel and crank revolution counters and their event timestamps are
+raw inputs to rate calculations and are excluded from the mapping. The sample
+keeps those values, and `source_addresses` is excluded from serialization.

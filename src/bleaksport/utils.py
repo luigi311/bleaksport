@@ -21,10 +21,18 @@ def merge_sensor_sample[T: RunningSample | CyclingSample](
     last: T | None,
     address: str | None,
 ) -> T:
-    """Fuse partial measurements and keep the BLE address of each retained value."""
+    """Fuse partial samples and retain BLE addresses for attributed measurements."""
     update = new.model_dump(exclude_none=True)
     sources = last.source_addresses.copy() if last is not None else {}
-    for field in ("speed_mps", "distance_m", "cadence_spm", "cadence_rpm", "power_watts"):
+    for field in (
+        "speed_mps",
+        "distance_m",
+        "cadence_spm",
+        "cadence_rpm",
+        "stride_length_m",
+        "wheel_rpm",
+        "power_watts",
+    ):
         if field in update:
             if address is None:
                 sources.pop(field, None)
