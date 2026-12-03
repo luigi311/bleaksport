@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from bleak import BleakClient
     from bleak.backends.device import BLEDevice
 
+    from bleaksport.device_info import DeviceInfoCallback
+
 # 16-bit SIG-assigned UUID for the standard Heart Rate Service
 HEART_RATE_SERVICE_UUID = "0000180d-0000-1000-8000-00805f9b34fb"
 UUID_HR_MEASUREMENT = "00002a37-0000-1000-8000-00805f9b34fb"
@@ -165,6 +167,7 @@ class HeartRateMux(MuxBase):
         ble_lock: asyncio.Lock | None = None,
         reconnect_backoff_s: float = 2.0,
         on_link: Callable[[str, bool, dict[str, bool]], None] | None = None,
+        on_device_info: DeviceInfoCallback | None = None,
     ) -> None:
         def _addr_of(x):
             if x is None:
@@ -181,6 +184,7 @@ class HeartRateMux(MuxBase):
             ble_lock=ble_lock,
             reconnect_backoff_s=reconnect_backoff_s,
             on_link=on_link or (lambda *_: None),
+            on_device_info=on_device_info,
         )
 
         self._user_on_sample = on_sample or (lambda _s: None)

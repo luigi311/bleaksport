@@ -3,6 +3,7 @@
 from pyftms import MachineType
 
 from bleaksport.cycling import CyclingMux, CyclingSession
+from bleaksport.device_info import DeviceInfo
 from bleaksport.discover import (
     discover_cycling_devices,
     discover_ftms_devices,

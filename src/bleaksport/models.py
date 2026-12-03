@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pyftms import MachineType
 
 
@@ -8,6 +8,7 @@ class BaseSample(BaseModel):
     timestamp_ms: int
     distance_m: float | None = None
     power_watts: int | None = None
+    source_addresses: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     altitude_m: float | None = None
 
     @property

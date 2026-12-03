@@ -5,6 +5,7 @@ import contextlib
 import re
 import struct
 import time
+from functools import partial
 from typing import TYPE_CHECKING
 
 from bleak import BleakError
@@ -12,13 +13,15 @@ from bleak import BleakError
 from bleaksport.core import s
 from bleaksport.models import RunningSample
 from bleaksport.mux_base import MuxBase
-from bleaksport.utils import merged_value
+from bleaksport.utils import merge_sensor_sample, merged_value
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from bleak import BleakClient
     from bleak.backends.device import BLEDevice
+
+    from bleaksport.device_info import DeviceInfoCallback
 
 # RSCS
 UUID_RSCS = s(0x1814)
@@ -196,6 +199,7 @@ class RunningMux(MuxBase):
         ble_lock: asyncio.Lock | None = None,
         reconnect_backoff_s: float = 2.0,
         on_link: Callable[[str, bool, dict[str, bool]], None] | None = None,
+        on_device_info: DeviceInfoCallback | None = None,
     ) -> None:
         # collapse speed+cadence roles to a single RSCS address if both point to the same device
         def _addr_of(x):
@@ -217,6 +221,7 @@ class RunningMux(MuxBase):
             ble_lock=ble_lock,
             reconnect_backoff_s=reconnect_backoff_s,
             on_link=on_link or (lambda *_: None),
+            on_device_info=on_device_info,
         )
 
         self._user_on_sample = on_sample or (lambda _s: None)
@@ -226,7 +231,7 @@ class RunningMux(MuxBase):
     async def _make_session(self, client: BleakClient) -> RunningSession:
         sess = RunningSession()
         # Wire session → mux fuser
-        sess.on_running(self._on_partial_sample)
+        sess.on_running(partial(self._on_partial_sample, address=self._device_address(client)))
         return sess
 
     async def _start_session(self, session: RunningSession, client: BleakClient) -> None:
@@ -235,19 +240,8 @@ class RunningMux(MuxBase):
     async def _stop_session(self, session: RunningSession, client: BleakClient) -> None:
         await session.stop(client)
 
-    def _on_partial_sample(self, part: RunningSample) -> None:
-        if self._last is None:
-            self._last = part.model_copy()
-        else:
-            self._last = RunningSample(
-                timestamp_ms=part.timestamp_ms,
-                speed_mps=merged_value(part, self._last, "speed_mps"),
-                cadence_spm=merged_value(part, self._last, "cadence_spm"),
-                stride_length_m=merged_value(part, self._last, "stride_length_m"),
-                distance_m=merged_value(part, self._last, "distance_m"),
-                is_running=merged_value(part, self._last, "is_running"),
-                power_watts=merged_value(part, self._last, "power_watts"),
-            )
+    def _on_partial_sample(self, part: RunningSample, *, address: str | None = None) -> None:
+        self._last = merge_sensor_sample(part, self._last, address)
         res = self._user_on_sample(self._last)
         if asyncio.iscoroutine(res):
             asyncio.create_task(res)

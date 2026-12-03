@@ -11,6 +11,7 @@ from dbus_fast import DBusError, Message, MessageType
 from pyftms import ResultCode
 
 from bleaksport import linux_bluez
+from bleaksport.device_info import DeviceInfo, UUID_BATTERY_LEVEL
 from bleaksport.heart_rate import HeartRateMux
 from bleaksport.mux_base import MuxBase
 from bleaksport.trainer import TrainerMux
@@ -184,6 +185,39 @@ class _LifecycleMux(MuxBase):
 
 class MuxLifecycleTests(unittest.IsolatedAsyncioTestCase):
     _SESSIONS_BEFORE_RESTART = 2
+    _FULL_BATTERY_PERCENT = 100
+
+    async def test_device_metadata_uses_streaming_client_and_cleans_up_on_cancellation(self):
+        client = _FakeBleakClient()
+        char = SimpleNamespace(uuid=UUID_BATTERY_LEVEL, properties=["read", "notify"])
+        client.services = SimpleNamespace(characteristics={1: char})
+        client.read_gatt_char = AsyncMock(return_value=bytearray([100]))
+        client.start_notify = AsyncMock()
+        client.stop_notify = AsyncMock()
+        mux = _LifecycleMux()
+        mux._start_session = AsyncMock()
+        seen = asyncio.Event()
+        updates = []
+
+        def on_info(address, info):
+            updates.append((address, info))
+            if info.battery_percent == self._FULL_BATTERY_PERCENT:
+                seen.set()
+
+        mux._on_device_info = on_info
+        with patch("bleaksport.mux_base.BleakClient", return_value=client) as make_client:
+            task = asyncio.create_task(mux._run_device("AA:BB", {"sensor"}))
+            await asyncio.wait_for(seen.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        make_client.assert_called_once()
+        self.assertIn(("AA:BB", DeviceInfo(battery_percent=100)), updates)
+        self.assertEqual(updates[-1], ("AA:BB", DeviceInfo()))
+        self.assertTrue(mux.session_stopped)
+        self.assertEqual(client.disconnect_calls, 1)
+        client.stop_notify.assert_not_called()
 
     async def test_pairing_failures_continue_with_hr_samples_and_clean_up(self):
         for error in (
