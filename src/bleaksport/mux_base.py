@@ -10,6 +10,7 @@ from bleak import BleakClient, BleakError
 from loguru import logger
 
 from bleaksport.core import s
+from bleaksport.device_info import DeviceInfoCallback, DeviceInfoSession
 from bleaksport.linux_bluez import bluez_disconnect
 
 if TYPE_CHECKING:
@@ -42,9 +43,11 @@ class MuxBase:
         ble_lock: asyncio.Lock | None = None,
         reconnect_backoff_s: float = 2.0,
         on_link: Callable[[str, bool, dict[str, bool]], None] | None = None,
+        on_device_info: DeviceInfoCallback | None = None,
     ) -> None:
         self._on_status = on_status or (lambda _m: None)
         self._on_link = on_link or (lambda *_: None)
+        self._on_device_info = on_device_info
         self._ble_lock = ble_lock or asyncio.Lock()
         self._reconnect_backoff_s = reconnect_backoff_s
 
@@ -88,6 +91,13 @@ class MuxBase:
     def _format_roles_for_status(self, roles: Iterable[str]) -> str:
         return ",".join(sorted(roles)) or "-"
 
+    def _device_address(self, client: BleakClient) -> str:
+        """Return the stable connection key used in link and metadata callbacks."""
+        return next(
+            (addr for addr, active in self._clients.items() if active is client),
+            client.address,
+        )
+
     # ---- public API ----
     async def start(self) -> None:
         """
@@ -130,6 +140,7 @@ class MuxBase:
             disconnect_path: str | None = None
             client: BleakClient | None = None
             session: Any = None
+            device_info: DeviceInfoSession | None = None
             needs_bluez_fallback = False
             retry_unpaired = False
             try:
@@ -190,6 +201,10 @@ class MuxBase:
                 except Exception as e:
                     logger.warning(f"on_link call failed for {addr} {e}")
 
+                if self._on_device_info is not None:
+                    device_info = DeviceInfoSession(addr, self._on_device_info, self._ble_lock)
+                    device_info.start(client)
+
                 # Stay alive until disconnected or stop
                 while client.is_connected and not self._stop_evt.is_set():
                     await asyncio.sleep(1.0)
@@ -211,6 +226,9 @@ class MuxBase:
                 with contextlib.suppress(Exception):
                     self._on_link(addr, False, {})
                     logger.debug("on_link nulled")
+
+                if device_info is not None:
+                    device_info.stop()
 
                 session_to_stop = self._sessions.pop(addr, None) or session
                 client_to_disconnect = self._clients.pop(addr, None) or client

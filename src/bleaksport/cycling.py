@@ -4,18 +4,21 @@ import asyncio
 import contextlib
 import struct
 import time
+from functools import partial
 from typing import TYPE_CHECKING
 
 from bleaksport.core import s
 from bleaksport.models import CyclingSample
 from bleaksport.mux_base import MuxBase
-from bleaksport.utils import merged_value
+from bleaksport.utils import merge_sensor_sample
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
     from bleak import BleakClient
     from bleak.backends.device import BLEDevice
+
+    from bleaksport.device_info import DeviceInfoCallback
 
 # Services / Characteristics
 UUID_CSCS = s(0x1816)
@@ -202,6 +205,7 @@ class CyclingMux(MuxBase):
         ble_lock: asyncio.Lock | None = None,
         reconnect_backoff_s: float = 2.0,
         on_link: Callable[[str, bool, dict[str, bool]], None] | None = None,
+        on_device_info: DeviceInfoCallback | None = None,
     ) -> None:
         def _addr_of(x):
             if x is None:
@@ -221,6 +225,7 @@ class CyclingMux(MuxBase):
             ble_lock=ble_lock,
             reconnect_backoff_s=reconnect_backoff_s,
             on_link=on_link or (lambda *_: None),
+            on_device_info=on_device_info,
         )
 
         self._user_on_sample = on_sample or (lambda _s: None)
@@ -230,7 +235,7 @@ class CyclingMux(MuxBase):
     # ---- MuxBase overrides ----
     async def _make_session(self, client: BleakClient) -> CyclingSession:
         sess = CyclingSession(wheel_circumference_m=self._wheel_circumference_m)
-        sess.on_cycling(self._on_partial_sample)
+        sess.on_cycling(partial(self._on_partial_sample, address=self._device_address(client)))
         return sess
 
     async def _start_session(self, session: CyclingSession, client: BleakClient) -> None:
@@ -239,22 +244,8 @@ class CyclingMux(MuxBase):
     async def _stop_session(self, session: CyclingSession, client: BleakClient) -> None:
         await session.stop(client)
 
-    def _on_partial_sample(self, part: CyclingSample) -> None:
-        # Fuse across devices (e.g., CSCS from one, CPS power from another)
-        if self._last is None:
-            self._last = part.model_copy()
-        else:
-            self._last = CyclingSample(
-                timestamp_ms=part.timestamp_ms,
-                cum_wheel_revs=merged_value(part, self._last, "cum_wheel_revs"),
-                last_wheel_event_time_s=merged_value(part, self._last, "last_wheel_event_time_s"),
-                cum_crank_revs=merged_value(part, self._last, "cum_crank_revs"),
-                last_crank_event_time_s=merged_value(part, self._last, "last_crank_event_time_s"),
-                power_watts=merged_value(part, self._last, "power_watts"),
-                speed_mps=merged_value(part, self._last, "speed_mps"),
-                wheel_rpm=merged_value(part, self._last, "wheel_rpm"),
-                cadence_rpm=merged_value(part, self._last, "cadence_rpm"),
-            )
+    def _on_partial_sample(self, part: CyclingSample, *, address: str | None = None) -> None:
+        self._last = merge_sensor_sample(part, self._last, address)
         res = self._user_on_sample(self._last)
         if asyncio.iscoroutine(res):
             asyncio.create_task(res)
